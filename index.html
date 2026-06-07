@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title> 강호수만을 위한 이목구비 게임</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #111;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            color: white;
+            overflow: hidden;
+        }
+        #container {
+            position: relative;
+            width: 100vw;
+            max-width: 480px;
+            height: 70vh;
+            border-radius: 20px;
+            overflow: hidden;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.7);
+            background: #000;
+        }
+        video {
+            display: none;
+        }
+        canvas {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+        }
+        #ui {
+            margin-top: 20px;
+            width: 100%;
+            max-width: 480px;
+            text-align: center;
+            padding: 0 20px;
+            box-sizing: border-box;
+        }
+        button {
+            background: #ff4757;
+            color: white;
+            border: none;
+            padding: 16px 32px;
+            font-size: 18px;
+            font-weight: bold;
+            border-radius: 30px;
+            cursor: pointer;
+            width: 100%;
+            box-shadow: 0 4px 15px rgba(255, 71, 87, 0.4);
+            transition: 0.2s;
+            -webkit-tap-highlight-color: transparent;
+        }
+        button:active { background: #ff6b81; transform: scale(0.98); }
+        button:disabled { background: #555; cursor: not-allowed; box-shadow: none; }
+        #status {
+            margin-top: 15px;
+            font-size: 18px;
+            font-weight: bold;
+            min-height: 25px;
+            color: #ffda79;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="container">
+        <video id="video" playsinline muted></video>
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <div id="ui">
+        <button id="startBtn" onclick="startGame()" disabled>엔진 초기화 중...</button>
+        <div id="status">카메라 권한을 확인하고 있습니다...</div>
+    </div>
+
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('startBtn');
+        const statusText = document.getElementById('status');
+
+        let faceMesh;
+        let camera;
+        
+        let gameState = 'IDLE'; 
+        const STAGES = ['leftEye', 'rightEye', 'nose', 'mouth'];
+        let currentStageIndex = 0; 
+        
+        let lastBlinkTime = 0;
+        const BLINK_THRESHOLD = 0.24; 
+
+        let fallingY = 0;
+        const FALL_SPEED = 5; 
+
+        let fixedBoxes = {};
+        let fixedDarkSkin = { r: 130, g: 90, b: 75 }; 
+
+        const LANDMARKS = {
+            leftEye: [33, 160, 158, 133, 153, 144],
+            rightEye: [362, 385, 387, 263, 373, 380],
+            mouth: [78, 308, 13, 14, 87, 317],
+            nose: [6, 129, 358, 2],
+            skinPoints: [234, 454, 101, 330, 215, 435, 135, 364]
+        };
+
+        const STAGE_NAMES = {
+            leftEye: "👁️ 왼쪽 눈",
+            rightEye: "👁️ 오른쪽 눈",
+            nose: "👃 콧대와 코",
+            mouth: "👄 입"
+        };
+
+        function getEAR(landmarks, indices) {
+            const p = indices.map(i => landmarks[i]);
+            const v1 = Math.hypot((p[1].x - p[5].x) * canvas.width, (p[1].y - p[5].y) * canvas.height);
+            const v2 = Math.hypot((p[2].x - p[4].x) * canvas.width, (p[2].y - p[4].y) * canvas.height);
+            const h = Math.hypot((p[0].x - p[3].x) * canvas.width, (p[0].y - p[3].y) * canvas.height);
+            return (v1 + v2) / (2.0 * h);
+        }
+
+        function getFeatureCircle(landmarks, indices, padding = 25) {
+            const xs = indices.map(i => landmarks[i].x * canvas.width);
+            const ys = indices.map(i => landmarks[i].y * canvas.height);
+            const minX = Math.min(...xs);
+            const maxX = Math.max(...xs);
+            const minY = Math.min(...ys);
+            const maxY = Math.max(...ys);
+
+            return {
+                cx: (minX + maxX) / 2,
+                cy: (minY + maxY) / 2,
+                rx: ((maxX - minX) / 2) + padding,
+                ry: ((maxY - minY) / 2) + padding
+            };
+        }
+
+        let shouldExtractSkin = false;
+        function startGame() {
+            gameState = 'PLAYING';
+            currentStageIndex = 0;
+            fixedBoxes = {};
+            fallingY = 0; 
+            shouldExtractSkin = true; 
+            statusText.innerText = `[1단계] ${STAGE_NAMES[STAGES[currentStageIndex]]} 맞추기!`;
+            startBtn.innerText = "다시 시작하기";
+        }
+
+        function onResults(results) {
+            canvas.width = video.videoWidth || 640;
+            canvas.height = video.videoHeight || 480;
+
+            ctx.drawImage(results.image, 0, 0, canvas.width, canvas.height);
+
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                const landmarks = results.multiFaceLandmarks[0];
+
+                const realCircles = {
+                    leftEye: getFeatureCircle(landmarks, LANDMARKS.leftEye, 25),
+                    rightEye: getFeatureCircle(landmarks, LANDMARKS.rightEye, 25),
+                    nose: getFeatureCircle(landmarks, LANDMARKS.nose, 20),
+                    mouth: getFeatureCircle(landmarks, LANDMARKS.mouth, 30)
+                };
+
+                if (shouldExtractSkin) {
+                    let darkestBrightness = Infinity;
+                    LANDMARKS.skinPoints.forEach(idx => {
+                        const pt = landmarks[idx];
+                        const px = ctx.getImageData(Math.floor(pt.x * canvas.width), Math.floor(pt.y * canvas.height), 1, 1).data;
+                        const brightness = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+                        if (brightness < darkestBrightness && px[3] > 0) {
+                            darkestBrightness = brightness;
+                            fixedDarkSkin = { r: px[0], g: px[1], b: px[2] };
+                        }
+                    });
+                    shouldExtractSkin = false;
+                }
+
+                // 지정해주신 정밀 불투명 비율을 반영한 RGBA 스트링 생성
+                const colorCenter = `rgba(${fixedDarkSkin.r}, ${fixedDarkSkin.g}, ${fixedDarkSkin.b}, 1.0)`;
+                const colorMid60 = `rgba(${fixedDarkSkin.r}, ${fixedDarkSkin.g}, ${fixedDarkSkin.b}, 0.9)`; // 60% 지점 불투명도 90%
+                const colorEdge = `rgba(${fixedDarkSkin.r}, ${fixedDarkSkin.g}, ${fixedDarkSkin.b}, 0.2)`;  // 외곽 투명도 80% (알파 0.2)
+
+                // 실시간 마스크 입히기
+                for (let key in realCircles) {
+                    applySoftSkinCover(realCircles[key], colorCenter, colorMid60, colorEdge);
+                }
+
+                // 게임 진행 및 낙하
+                if (gameState === 'PLAYING') {
+                    const currentStage = STAGES[currentStageIndex]; 
+                    fallingY += FALL_SPEED;
+                    if (fallingY > canvas.height) fallingY = 0;
+
+                    const leftEAR = getEAR(landmarks, LANDMARKS.leftEye);
+                    const rightEAR = getEAR(landmarks, LANDMARKS.rightEye);
+
+                    if (leftEAR < BLINK_THRESHOLD && rightEAR < BLINK_THRESHOLD) {
+                        const now = Date.now();
+                        if (now - lastBlinkTime > 1200) { 
+                            fixedBoxes[currentStage] = {
+                                rx: realCircles[currentStage].rx,
+                                ry: realCircles[currentStage].ry,
+                                yOffset: fallingY - realCircles[currentStage].cy
+                            };
+                            currentStageIndex++;
+                            fallingY = 0; 
+                            lastBlinkTime = now;
+
+                            if (currentStageIndex >= STAGES.length) {
+                                gameState = 'FINISHED';
+                                statusText.innerText = "🎉 완료! 오빠 고생해써요~!";
+                            } else {
+                                statusText.innerText = `[${currentStageIndex + 1}단계] ${STAGE_NAMES[STAGES[currentStageIndex]]} 맞추기!`;
+                            }
+                        }
+                    }
+
+                    const fallingCircle = {
+                        cx: realCircles[currentStage].cx,
+                        cy: fallingY,
+                        rx: realCircles[currentStage].rx,
+                        ry: realCircles[currentStage].ry
+                    };
+                    drawLiveSoftCircle(results.image, realCircles[currentStage], fallingCircle);
+                }
+
+                // 고정 조각 출력
+                for (let key in fixedBoxes) {
+                    const f = fixedBoxes[key];
+                    const fixedCircle = {
+                        cx: realCircles[key].cx,
+                        cy: realCircles[key].cy + f.yOffset,
+                        rx: realCircles[key].rx,
+                        ry: realCircles[key].ry
+                    };
+                    drawLiveSoftCircle(results.image, realCircles[key], fixedCircle);
+                }
+            }
+        }
+
+        // [중요 수정] 중심 60%까지 불투명도 90% 이상을 보전하는 그라데이션 커버 함수
+        function applySoftSkinCover(circle, cCenter, cMid, cEdge) {
+            ctx.save();
+            
+            const grad = ctx.createRadialGradient(
+                circle.cx, circle.cy, 0, // 완전 중심점
+                circle.cx, circle.cy, Math.max(circle.rx, circle.ry) // 외곽 경계선
+            );
+            
+            grad.addColorStop(0, cCenter);    // 중심: 100% 불투명하게 이목구비 완벽 차단
+            grad.addColorStop(0.7, cMid);     // [요청 반영] 중심에서 60% 영역까지 불투명도 90% 강력 유지!
+            grad.addColorStop(1, cEdge);      // 60% ~ 100% 구간 동안 연해지며 최종 투명도 80%(알파 0.2) 마감
+
+            ctx.fillStyle = grad;
+            
+            ctx.beginPath();
+            ctx.translate(circle.cx, circle.cy);
+            ctx.scale(circle.rx / circle.ry, 1);
+            ctx.arc(0, 0, circle.ry, 0, Math.PI * 2);
+            ctx.closePath();
+            
+            ctx.setTransform(1, 0, 0, 1, 0, 0); 
+            ctx.fill();
+            ctx.restore();
+        }
+
+        function drawLiveSoftCircle(videoSource, srcCircle, dstCircle) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.translate(dstCircle.cx, dstCircle.cy);
+            ctx.scale(dstCircle.rx / dstCircle.ry, 1);
+            ctx.arc(0, 0, dstCircle.ry, 0, Math.PI * 2);
+            ctx.closePath();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.clip(); 
+            
+            const srcX = srcCircle.cx - srcCircle.rx;
+            const srcY = srcCircle.cy - srcCircle.ry;
+            const srcW = srcCircle.rx * 2;
+            const srcH = srcCircle.ry * 2;
+            
+            const dstX = dstCircle.cx - dstCircle.rx;
+            const dstY = dstCircle.cy - dstCircle.ry;
+            const dstW = dstCircle.rx * 2;
+            const dstH = dstCircle.ry * 2;
+            
+            ctx.drawImage(videoSource, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+            ctx.restore();
+        }
+
+        async function initGame() {
+            try {
+                faceMesh = new FaceMesh({
+                    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+                });
+                faceMesh.setOptions({
+                    maxNumFaces: 1,
+                    refineLandmarks: true,
+                    minDetectionConfidence: 0.6,
+                    minTrackingConfidence: 0.6
+                });
+                faceMesh.onResults(onResults);
+                camera = new Camera(video, {
+                    onFrame: async () => { await faceMesh.send({ image: video }); },
+                    width: 640, height: 480, facingMode: 'user'
+                });
+                await camera.start();
+                startBtn.disabled = false;
+                startBtn.innerText = "호수 게임 시작!";
+                statusText.innerText = "준비 완료!";
+            } catch (err) {
+                console.error(err);
+            }
+        }
+        window.onload = initGame;
+    </script>
+</body>
+</html>
